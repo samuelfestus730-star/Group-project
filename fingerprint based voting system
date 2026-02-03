@@ -1,0 +1,245 @@
+import hashlib
+import os
+import sqlite3
+import base64  # Placeholder for encryption
+from datetime import datetime
+import tkinter as tk
+from tkinter import messagebox, simpledialog
+
+# Global database connection (SQLite in-memory for demo)
+conn = sqlite3.connect(':memory:')
+cursor = conn.cursor()
+
+# Initialize tables
+cursor.execute('''
+CREATE TABLE IF NOT EXISTS voter_registry (
+    voter_id TEXT PRIMARY KEY,
+    hashed_template TEXT NOT NULL,
+    salt TEXT NOT NULL,
+    voted INTEGER DEFAULT 0,
+    registration_date TEXT DEFAULT CURRENT_TIMESTAMP
+)
+''')
+
+cursor.execute('''
+CREATE TABLE IF NOT EXISTS vote_ledger (
+    entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_token TEXT NOT NULL,
+    encrypted_ballot TEXT NOT NULL,
+    timestamp TEXT DEFAULT CURRENT_TIMESTAMP
+)
+''')
+
+cursor.execute('''
+CREATE TABLE IF NOT EXISTS audit_log (
+    log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    action TEXT NOT NULL,
+    details TEXT,
+    timestamp TEXT DEFAULT CURRENT_TIMESTAMP
+)
+''')
+conn.commit()
+
+# Utility functions (same as before)
+def hash_template(template, salt):
+    return hashlib.sha256((template + salt).encode()).hexdigest()
+
+def encrypt_data(data, key):
+    combined = f"{data}|{key}"
+    return base64.b64encode(combined.encode()).decode()
+
+def decrypt_data(encrypted_data, key):
+    decoded = base64.b64decode(encrypted_data).decode()
+    data, stored_key = decoded.split('|', 1)
+    if stored_key == key:
+        return data
+    else:
+        raise ValueError("Decryption failed")
+
+def log_audit(action, details=""):
+    cursor.execute("INSERT INTO audit_log (action, details) VALUES (?, ?)", (action, details))
+    conn.commit()
+
+# Backend functions (same as before)
+def register_voter(fingerprint_image):
+    template = extract_minutiae(fingerprint_image)
+    salt = os.urandom(16).hex()
+    hashed_template = hash_template(template, salt)
+    voter_id = generate_unique_id()
+    cursor.execute("INSERT INTO voter_registry (voter_id, hashed_template, salt) VALUES (?, ?, ?)",
+                   (voter_id, hashed_template, salt))
+    conn.commit()
+    log_audit("Registered voter", f"ID: {voter_id}")
+    return voter_id
+
+def authenticate_voter(voter_id, fingerprint_image):
+    cursor.execute("SELECT hashed_template, salt, voted FROM voter_registry WHERE voter_id = ?", (voter_id,))
+    row = cursor.fetchone()
+    if not row or row[2]:
+        return False, "Invalid or already voted"
+    template = extract_minutiae(fingerprint_image)
+    computed_hash = hash_template(template, row[1])
+    if computed_hash == row[0]:
+        session_token = generate_session_token()
+        log_audit("Authenticated voter", f"ID: {voter_id}")
+        return True, session_token
+    else:
+        log_audit("Failed authentication", f"ID: {voter_id}")
+        return False, "Biometric mismatch"
+
+def cast_vote(voter_id, ballot, session_token):
+    encrypted_ballot = encrypt_data(str(ballot), session_token)
+    cursor.execute("INSERT INTO vote_ledger (session_token, encrypted_ballot) VALUES (?, ?)",
+                   (session_token, encrypted_ballot))
+    cursor.execute("UPDATE voter_registry SET voted = 1 WHERE voter_id = ?", (voter_id,))
+    conn.commit()
+    log_audit("Vote cast", f"Session: {session_token}")
+    return True
+
+def tally_votes(admin_id, password):
+    if admin_id != "admin1" or password != "password":
+        return "Access denied"
+    results = {}
+    cursor.execute("SELECT session_token, encrypted_ballot FROM vote_ledger")
+    for row in cursor.fetchall():
+        try:
+            ballot_str = decrypt_data(row[1], row[0])
+            ballot = eval(ballot_str)
+            candidate = ballot.get('candidate')
+            results[candidate] = results.get(candidate, 0) + 1
+        except:
+            continue
+    log_audit("Tally performed", f"By: {admin_id}")
+    return results
+
+def extract_minutiae(image):
+    return f"minutiae_from_{image}"
+
+def generate_unique_id():
+    return f"voter_{os.urandom(4).hex()}"
+
+def generate_session_token():
+    return os.urandom(16).hex()
+
+# GUI Functions
+def show_main_menu():
+    root = tk.Tk()
+    root.title("Fingerprint-Based Voting System")
+    root.geometry("400x300")
+    
+    tk.Label(root, text="Main Menu", font=("Arial", 16)).pack(pady=10)
+    
+    tk.Button(root, text="Register Voter", command=lambda: open_registration(root)).pack(pady=5)
+    tk.Button(root, text="Authenticate Voter", command=lambda: open_authentication(root)).pack(pady=5)
+    tk.Button(root, text="Cast Vote", command=lambda: open_voting(root)).pack(pady=5)
+    tk.Button(root, text="Admin Tally", command=lambda: open_tally(root)).pack(pady=5)
+    tk.Button(root, text="View Audit Logs", command=view_audit_logs).pack(pady=5)
+    tk.Button(root, text="Exit", command=root.quit).pack(pady=5)
+    
+    root.mainloop()
+
+def open_registration(parent):
+    def submit():
+        fingerprint = entry.get()
+        if fingerprint:
+            voter_id = register_voter(fingerprint)
+            messagebox.showinfo("Success", f"Voter registered! ID: {voter_id}")
+            reg_win.destroy()
+        else:
+            messagebox.showerror("Error", "Enter a fingerprint image (simulated).")
+    
+    reg_win = tk.Toplevel(parent)
+    reg_win.title("Register Voter")
+    tk.Label(reg_win, text="Enter Fingerprint Image (e.g., 'image1'):").pack()
+    entry = tk.Entry(reg_win)
+    entry.pack()
+    tk.Button(reg_win, text="Register", command=submit).pack()
+
+def open_authentication(parent):
+    def submit():
+        voter_id = entry_id.get()
+        fingerprint = entry_fp.get()
+        if voter_id and fingerprint:
+            success, result = authenticate_voter(voter_id, fingerprint)
+            if success:
+                messagebox.showinfo("Success", f"Authenticated! Session Token: {result}")
+                global current_token
+                current_token = result
+                auth_win.destroy()
+            else:
+                messagebox.showerror("Error", result)
+        else:
+            messagebox.showerror("Error", "Enter Voter ID and Fingerprint.")
+    
+    auth_win = tk.Toplevel(parent)
+    auth_win.title("Authenticate Voter")
+    tk.Label(auth_win, text="Voter ID:").pack()
+    entry_id = tk.Entry(auth_win)
+    entry_id.pack()
+    tk.Label(auth_win, text="Fingerprint Image (e.g., 'image1'):").pack()
+    entry_fp = tk.Entry(auth_win)
+    entry_fp.pack()
+    tk.Button(auth_win, text="Authenticate", command=submit).pack()
+
+def open_voting(parent):
+    if 'current_token' not in globals() or not current_token:
+        messagebox.showerror("Error", "Authenticate first!")
+        return
+    
+    def submit():
+        voter_id = entry_id.get()
+        candidate = entry_cand.get()
+        if voter_id and candidate:
+            ballot = {'candidate': candidate}
+            if cast_vote(voter_id, ballot, current_token):
+                messagebox.showinfo("Success", "Vote cast!")
+                vote_win.destroy()
+            else:
+                messagebox.showerror("Error", "Voting failed.")
+        else:
+            messagebox.showerror("Error", "Enter Voter ID and Candidate.")
+    
+    vote_win = tk.Toplevel(parent)
+    vote_win.title("Cast Vote")
+    tk.Label(vote_win, text="Voter ID:").pack()
+    entry_id = tk.Entry(vote_win)
+    entry_id.pack()
+    tk.Label(vote_win, text="Candidate (e.g., 'A'):").pack()
+    entry_cand = tk.Entry(vote_win)
+    entry_cand.pack()
+    tk.Button(vote_win, text="Vote", command=submit).pack()
+
+def open_tally(parent):
+    def submit():
+        admin_id = entry_id.get()
+        password = entry_pw.get()
+        results = tally_votes(admin_id, password)
+        if isinstance(results, dict):
+            messagebox.showinfo("Tally Results", str(results))
+        else:
+            messagebox.showerror("Error", results)
+        tally_win.destroy()
+    
+    tally_win = tk.Toplevel(parent)
+    tally_win.title("Admin Tally")
+    tk.Label(tally_win, text="Admin ID:").pack()
+    entry_id = tk.Entry(tally_win)
+    entry_id.pack()
+    tk.Label(tally_win, text="Password:").pack()
+    entry_pw = tk.Entry(tally_win, show="*")
+    entry_pw.pack()
+    tk.Button(tally_win, text="Tally", command=submit).pack()
+
+def view_audit_logs():
+    cursor.execute("SELECT timestamp, action, details FROM audit_log")
+    logs = cursor.fetchall()
+    log_text = "\n".join([f"{row[0]}: {row[1]} - {row[2]}" for row in logs])
+    messagebox.showinfo("Audit Logs", log_text or "No logs yet.")
+
+# Global variable for session token
+current_token = None
+
+# Run the GUI
+if __name__ == "__main__":
+    show_main_menu()
+    conn.close()
